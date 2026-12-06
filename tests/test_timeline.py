@@ -9,6 +9,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from stem_separator.audio.playback import Preview, WaveformPeaks
+from stem_separator.gui.clip_editor import clip_frame
 from stem_separator.gui.controls import plot_x
 from stem_separator.gui.results import Results
 
@@ -127,6 +128,63 @@ def test_solo_overrides_mute_without_discarding_mix_or_locking_active_track(monk
         assert results.active_solo is None
         assert results.player.gains == (.43, .43, .43)
         app.processEvents()
+    finally:
+        results.clear()
+        results.close()
+
+
+def test_clip_drag_resize_edit_and_save_leave_the_other_tracks_intact(monkeypatch) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    results = Results()
+    results.resize(900, 500)
+    results.show()
+    frames = 40_000
+    samples = np.zeros((frames, 2), dtype=np.float32)
+    peaks = WaveformPeaks(samples[:1], samples[:1], samples[:1], frames, frames)
+    preview = Preview((samples,) * 2, (peaks,) * 2, 1000)
+    results.set_preview(preview, ("drums", "synth"))
+    try:
+        wave = results.waveforms[1]
+
+        def point(fraction):
+            return QPoint(round(plot_x(fraction, wave.width())), wave.height() // 2)
+
+        button = Qt.MouseButton.LeftButton
+        QTest.mouseClick(wave, button, pos=point(.2))
+        old_position = results.player.position
+        assert old_position / frames == pytest.approx(.2, abs=.002)
+        QTest.mousePress(wave, button, pos=point(.75))
+        QTest.mouseMove(wave, point(.25))
+        QTest.mouseRelease(wave, button, pos=point(.25))
+        assert results.player.position == old_position
+        assert results.waveforms[0]._selection is None
+        assert wave._selection == pytest.approx((.25, .75), abs=.002)
+        assert results.clip_editor.isVisible()
+
+        QTest.mousePress(wave, button, pos=point(.75))
+        QTest.mouseMove(wave, point(.8))
+        QTest.mouseRelease(wave, button, pos=point(.8))
+        assert wave._selection == pytest.approx((.25, .8), abs=.002)
+
+        editor = results.clip_editor
+        editor.start.selectAll()
+        QTest.keyClicks(editor.start, "0:12.345")
+        editor.end.selectAll()
+        QTest.keyClicks(editor.end, "0:10.000")
+        assert not editor.save.isEnabled() and not editor.preview.isEnabled()
+        editor.end.selectAll()
+        QTest.keyClicks(editor.end, "0:16.500")
+        saved = []
+        results.save_clip_requested.connect(lambda *clip: saved.append(clip))
+        editor.save.click()
+        assert saved == [("synth", 12_345, 16_500)]
+        assert editor.duration.text() == "时长 0:04.155"
+        results.set_preview(preview, ("drums", "synth"))
+        app.processEvents()
+        assert editor.isHidden() and results.waveforms[1]._selection is None
+        assert clip_frame("0:01.000", 0, 44100, 44_099) == 44_099
+        assert clip_frame("0:01.001", 0, 44100, 44_099) is None
     finally:
         results.clear()
         results.close()

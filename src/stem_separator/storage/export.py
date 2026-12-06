@@ -1,5 +1,6 @@
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -18,15 +19,19 @@ def check_destination(destination: Path) -> None:
 
 
 @contextmanager
-def _stage_export(destination: Path) -> Iterator[Path]:
+def _stage_export(destination: Path, *, file: bool = False) -> Iterator[Path]:
     check_destination(destination)
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=".stems-", dir=destination.parent) as temp:
-            staging = Path(temp) / "stems"
-            staging.mkdir()
+            staging = Path(temp) / (destination.name if file else "stems")
+            if not file:
+                staging.mkdir()
             yield staging
-            staging.rename(destination)
+            if file and os.name != "nt":
+                os.link(staging, destination)
+            else:
+                staging.rename(destination)
     except InterruptedError:
         raise
     except (OSError, sf.SoundFileError) as error:
@@ -56,6 +61,37 @@ def copy_stems(destination: Path, selected: list[Path], *,
                     if progress is not None and percent != last_percent:
                         progress(done, total)
                         last_percent = percent
+        if check_cancel is not None:
+            check_cancel()
+    return destination
+
+
+def copy_stem_clip(source: Path, destination: Path, start: int, end: int, *,
+                   progress: Callable[[int, int], None] | None = None,
+                   check_cancel: Callable[[], None] | None = None) -> Path:
+    """Write the half-open range [start, end) without re-quantizing 24-bit samples."""
+    with _stage_export(destination, file=True) as staging, sf.SoundFile(source) as audio:
+        if audio.subtype != "PCM_24" or not 0 <= start < end <= audio.frames:
+            raise SeparationError("选区超出音轨范围，或音轨格式不受支持。")
+        audio.seek(start)
+        total = end - start
+        written = last_percent = 0
+        if progress is not None:
+            progress(0, total)
+        with sf.SoundFile(staging, "w", audio.samplerate, audio.channels, subtype="PCM_24", format="WAV") as output:
+            while written < total:
+                if check_cancel is not None:
+                    check_cancel()
+                frames = min(65_536, total - written)
+                block = audio.read(frames, dtype="int32", always_2d=True)
+                if len(block) != frames:
+                    raise SeparationError("读取音轨片段时提前到达文件末尾。")
+                output.write(block)
+                written += frames
+                percent = written * 100 // total
+                if progress is not None and percent != last_percent:
+                    progress(written, total)
+                    last_percent = percent
         if check_cancel is not None:
             check_cancel()
     return destination
