@@ -58,15 +58,30 @@ def main() -> int:
             if paths[3] not in MODEL_LABELS:
                 return 2
             model = cast(ModelChoice, paths[3])
-            service = SeparationService(build_backend(root, tuple(paths[4:]), quality, model))
+            if paths[2] == "extend":
+                # Add instruments to a finished result: separate the residual track only, at its
+                # own sample rate, so the new tracks line up with the tracks that are kept.
+                import soundfile as sf
+                from stem_separator.backends.cascade import Resampled
+
+                rate = sf.info(str(source)).samplerate
+                backend = Resampled(build_backend(root, tuple(paths[4:]), quality, model), rate)
+            elif paths[2] == "cascade":
+                # Four stems first, then dominant instruments from "other". Arguments are full-mix hints.
+                from stem_separator.backends.cascade import CascadeBackend
+
+                backend = CascadeBackend(build_backend(root, (), quality, model), root, quality, tuple(paths[4:]))
+            else:
+                backend = build_backend(root, tuple(paths[4:]), quality, model)
+            service = SeparationService(backend)
             device = cast(Device, os.environ.get("STEM_SEPARATOR_BENCH_DEVICE", "auto"))
             result = service.run(SeparationRequest(source, output_root, device), progress,
-                                 filter_empty=paths[2] == "automatic",
+                                 filter_empty=paths[2] in ("automatic", "cascade", "extend"),
                                  check_cancel=check_cancel)
             check_cancel()
             emit("result", tracks=list(result.paths), paths={name: str(path) for name, path in result.paths.items()},
                  device=result.device, frames=result.frames, sample_rate=result.sample_rate,
-                 model=result.model, diagnostics=result.diagnostics, validation_notice=result.validation_notice,
+                 model=result.model, diagnostics=result.diagnostics, validation_notice=result.validation_notice, analysis=result.analysis,
                  export_gain=result.export_gain,
                  elapsed_seconds=result.elapsed_seconds, inference_seconds=result.inference_seconds,
                  peak_bytes=result.cuda_peak_allocated_bytes, reserved_bytes=result.cuda_peak_reserved_bytes,

@@ -1,6 +1,9 @@
 import argparse
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
+from shutil import copy2
 import sys
 from tempfile import gettempdir
 from threading import Event
@@ -15,7 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from stem_separator.audio.playback import Preview, load_preview
-from stem_separator.application.instruments import LABELS, REMAINDER, validate_model_selection
+from stem_separator.application.instruments import FOUR_STEM_TARGETS, LABELS, REMAINDER, validate_model_selection
 from stem_separator.application.planning import AutomaticPlan, plan_automatic
 from stem_separator.application.stem_validation import quiet_unconfirmed_stems
 from stem_separator.application.types import MODEL_LABELS, QUALITY_LABELS, ModelChoice, Quality, SeparationError
@@ -32,10 +35,12 @@ from stem_separator.gui.theme import (
     ACCENT, ERROR, SPACE, STATUS_GREEN, STATUS_IDLE, STYLE, app_icon, interface_font, matte_tile,
     silver_palette, technical_font,
 )
-from stem_separator.storage.export import copy_stems
+from stem_separator.storage.export import copy_stem_clip, copy_stems
 from stem_separator.storage.model_cache import assets_for_targets
 
 FORMATS = (".wav", ".mp3", ".flac", ".m4a", ".ogg")
+RESIDUALS = ("other", REMAINDER)
+STEM_TARGETS = {stem: target for target, stem in FOUR_STEM_TARGETS.items()}
 
 
 @dataclass
@@ -83,6 +88,8 @@ class MainWindow(QMainWindow):
         self.result_quality: Quality | None = None
         self.recognized = False
         self.manual_targets = False
+        # While instruments are added to a finished result: the kept tracks and the residual's name.
+        self.extension: tuple[dict[str, Path], str] | None = None
         self.automatic_plan: AutomaticPlan | None = None
         self.pending_setup: SongSetup | None = None
         self.previous: PreviousResult | None = None
@@ -204,6 +211,7 @@ class MainWindow(QMainWindow):
         self.cancel.clicked.connect(self._cancel)
         self.results = Results()
         self.results.audio_error.connect(lambda detail: self._show_notice(f"无法播放，请检查系统音频输出。{detail}"))
+        self.results.save_clip_requested.connect(self._save_clip)
         self.content.addWidget(panel)
         self.content.addWidget(self.results)
         layout.addWidget(self.content, 1)
@@ -378,6 +386,19 @@ class MainWindow(QMainWindow):
         dialog.exec()
         dialog.deleteLater()
 
+    def _result_instruments(self) -> tuple[str, ...]:
+        """Instrument ids of the separated tracks, without the residual track."""
+        return tuple(STEM_TARGETS.get(name, name) for name in self.paths if name not in RESIDUALS)
+
+    def _added_instruments(self) -> tuple[str, ...]:
+        """Instruments added on top of the current result; empty when the song needs a full separation."""
+        if not self.manual_targets or not any(name in self.paths for name in RESIDUALS):
+            return ()
+        kept = self._result_instruments()
+        if not set(kept) <= set(self.targets):
+            return ()
+        return tuple(name for name in self.targets if name not in kept)
+
     def _prepare_separation(self) -> None:
         if not self.manual_targets and self.automatic_plan:
             self.start_separation()
@@ -388,7 +409,9 @@ class MainWindow(QMainWindow):
             self._restore_result()
             self._show_notice(str(error))
             return
-        assets = assets_for_targets(self.model_dir, self.targets, self.quality, self.model)
+        added = self._added_instruments()
+        assets = (assets_for_targets(self.model_dir, added, self.quality, "detailed") if added
+                  else assets_for_targets(self.model_dir, self.targets, self.quality, self.model))
         if self._models_present(assets):
             self.start_separation()
 
@@ -431,6 +454,9 @@ class MainWindow(QMainWindow):
     @Slot()
     def _choose_instruments(self) -> None:
         selection = self.targets if self.targets != (REMAINDER,) else ()
+        if self.paths and not (self.manual_targets and self.targets != self.result_targets):
+            # Start from the tracks the user hears, so adding an instrument keeps them.
+            selection = self._result_instruments()
         menu = InstrumentMenu(self.instruments, selection, self.uncertain_targets)
         menu.applied.connect(self._apply_instruments)
         menu.open()
@@ -469,6 +495,10 @@ class MainWindow(QMainWindow):
     def start_separation(self) -> None:
         if self.busy or self.source is None:
             return
+        added = self._added_instruments()
+        residual = next((name for name in RESIDUALS if name in self.paths), "")
+        current = dict(self.paths)
+        self.extension = None
         self._retain_result()
         try:
             self.session = AudioCache(self.cache_root)
@@ -476,10 +506,31 @@ class MainWindow(QMainWindow):
             self._restore_result()
             self._show_notice(f"无法创建临时目录。{error}")
             return
+        if added:
+            # Keep every separated track as it is and extract only the new instruments from the
+            # residual track. The previous result is deleted after success, so copy its files.
+            folder = self.session.path / "kept"
+            try:
+                folder.mkdir()
+                kept = {name: Path(copy2(path, folder / path.name)) for name, path in current.items()
+                        if name != residual}
+                source = Path(copy2(current[residual], self.session.path / "residual.wav"))
+            except OSError as error:
+                self._clear_candidate()
+                self._restore_result()
+                self._show_notice(f"无法复制已有音轨。{error}")
+                return
+            self.extension = (kept, residual)
+            self._start_job("separate", source, self.session.path, "extend", "detailed", *added)
+            return
         selection = "manual" if self.manual_targets else "automatic"
         plan = self.automatic_plan if not self.manual_targets else None
+        targets = self.targets
+        if plan and plan.cascade:
+            # The cascade receives full-mix candidates as hints and decides its own tracks.
+            selection, targets = "cascade", plan.recognized
         self._start_job("separate", self.source, self.session.path, selection,
-                        plan.model if plan else self.model, *self.targets, job_quality=plan.quality if plan else None)
+                        plan.model if plan else self.model, *targets, job_quality=plan.quality if plan else None)
 
     def _start_job(self, phase: str, *paths: Path | str, job_quality: Quality | None = None) -> None:
         self.phase = phase
@@ -599,7 +650,9 @@ class MainWindow(QMainWindow):
                 self.automatic_plan = replace(plan, notice=f"{warning} {plan.notice}")
             self.recognized = True
             self.targets = plan.targets
-            self.uncertain_targets = tuple(dict.fromkeys((*result.get("uncertain", ()), *plan.unresolved)))
+            # Automatic mode decides by confidence: confident instruments get their own track and
+            # the rest stay in "other", so nothing is left for the user to confirm.
+            self.uncertain_targets = ()
             self._update_selection_button()
             self._prepare_separation()
             return
@@ -610,6 +663,8 @@ class MainWindow(QMainWindow):
             self.processing_panel.set_progress()
             self.state_detail.setText("正在生成波形与试听缓存…")
             self.paths = {name: Path(self.job_result["paths"][name]) for name in self.job_result["tracks"]}
+            if self.extension:
+                self.paths = self._merge_extension(self.paths)
             self.result_targets = self.targets
             self.result_quality = self.quality
             files = list(self.paths.values())
@@ -633,6 +688,18 @@ class MainWindow(QMainWindow):
                 self._model_error("本地模型校验失败", "请替换损坏的模型文件后重试。", detail, preserve_view=restored)
             else:
                 self._show_notice(f"处理失败。{detail[-400:]}" if detail else "处理失败，请重试。")
+
+    def _merge_extension(self, new: dict[str, Path]) -> dict[str, Path]:
+        """Previous tracks first, then the new instruments, then the smaller residual."""
+        kept, residual = self.extension
+        self.extension = None
+        paths = dict(kept)
+        paths.update((name, path) for name, path in new.items() if name not in RESIDUALS)
+        rest = next((new[name] for name in RESIDUALS if name in new), None)
+        if rest is not None:
+            renamed = rest.with_name(f"{residual}.wav")
+            paths[residual] = rest.replace(renamed) if rest != renamed else rest
+        return paths
 
     def _retry_automatic_route(self) -> bool:
         plan = self.automatic_plan
@@ -682,7 +749,8 @@ class MainWindow(QMainWindow):
             return
         self.results.set_preview(preview, tuple(self.paths))
         hidden = ()
-        if self.automatic_plan and self.job_result:
+        # The cascade only returns tracks that passed its confidence check; keep them all visible.
+        if self.automatic_plan and not self.automatic_plan.cascade and self.job_result:
             hidden = tuple(track for track in quiet_unconfirmed_stems(
                 self.job_result.get("diagnostics", {}), self.automatic_plan.recognized) if track in self.paths)
             if len(hidden) < len(self.paths):
@@ -691,18 +759,8 @@ class MainWindow(QMainWindow):
         self.tracks.setEnabled(True)
         self.metadata.setText(f"{self.source.suffix[1:].upper()} · {time_text(round(preview.duration))}")
         self.content.setCurrentWidget(self.results)
-        notice = self.automatic_plan.notice if self.automatic_plan else ""
-        if self.job_result and self.job_result.get("validation_notice"):
-            notice += self.job_result["validation_notice"]
-        if hidden and len(hidden) < len(self.paths):
-            notice += f"{len(hidden)} 条较弱的音轨已折叠，可在「音轨」菜单中显示。"
-        if self.uncertain_targets:
-            notice += f"「选择乐器」中有 {len(self.uncertain_targets)} 项待确认。"
-        if tuple(self.paths) == (REMAINDER,):
-            notice += "没有高置信度音轨。可以手动选择乐器后重新分离。"
-        elif self.result_targets:
-            notice += "实验性分离结果，可能有串音或误提取。"
-        self._show_notice(notice, error=False)
+        # No explanatory text under the results: only errors are shown there.
+        self._show_notice()
         self.results.play_key.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _check_preview_cancel(self) -> None:
@@ -817,22 +875,47 @@ class MainWindow(QMainWindow):
         while destination.exists() or destination.is_symlink():
             destination = root / f"{self.source.stem} ({suffix})"
             suffix += 1
-        self._show_notice("正在保存音轨…", error=False)
+        self._start_export(partial(copy_stems, destination, selected), "正在保存音轨")
+
+    @Slot(str, object, object)
+    def _save_clip(self, track: str, start: int, end: int) -> None:
+        if self.busy or self.source is None or track not in self.paths:
+            return
+        suggested = self.source.with_name(f"{self.source.stem} - {LABELS[track]} - 片段.wav")
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "保存片段", str(suggested), "WAV 音频 (*.wav)",
+            options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not filename:
+            return
+        destination = Path(filename)
+        if destination.suffix.lower() != ".wav":
+            destination = destination.with_name(destination.name + ".wav")
+        if destination.parent.resolve().is_relative_to(self.cache_root.resolve()):
+            self._show_notice("请选择临时音频缓存以外的位置。")
+            return
+        if destination.exists() or destination.is_symlink():
+            self._show_notice("此文件已存在，请使用其他文件名。")
+            return
+        self._start_export(partial(copy_stem_clip, self.paths[track], destination, start, end), "正在保存片段")
+
+    def _start_export(self, write: Callable[..., Path], title: str) -> None:
+        self._show_notice(f"{title}…", error=False)
         self.phase = "save"
         self._set_busy(True)
         self.export_cancel.clear()
         self.export_resume = bool(self.results.player and self.results.player.playing)
         if self.export_resume:
             self.results.toggle_play()
-        self._status("正在保存音轨", "正在写入所选文件夹…", cancellable=True)
+        self._status(title, "正在写入所选位置…", cancellable=True)
         self._show_stage(Stage.FINALIZING)
-        self.state_title.setText("正在保存音轨")
+        self.state_title.setText(title)
         self.processing_model.setText("模型 · 已完成分离")
         self.processing_panel.device.setText("设备 · 本地磁盘")
         self.processing_panel.set_progress()
         signals = TaskSignals()
-        task = BackgroundTask(lambda: copy_stems(
-            destination, selected, check_cancel=self._check_export_cancel,
+        task = BackgroundTask(lambda: write(
+            check_cancel=self._check_export_cancel,
             progress=signals.progress.emit), signals=signals)
         signals.progress.connect(self._export_progress)
         task.start(self._saved)

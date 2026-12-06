@@ -3,7 +3,7 @@ from pathlib import Path
 
 from stem_separator.application.instruments import FOUR_STEM_TARGETS, GROUPS, LABELS
 from stem_separator.application.types import MODEL_LABELS, ModelChoice, Quality, SeparationError
-from stem_separator.storage.model_cache import assets_for_targets
+from stem_separator.storage.model_cache import assets_for_targets, model_assets
 
 
 @dataclass(frozen=True)
@@ -15,6 +15,14 @@ class AutomaticPlan:
     unresolved: tuple[str, ...]
     notice: str
     attempted: tuple[tuple[ModelChoice, Quality], ...] = ()
+    # Run the four-stem model, then extract dominant instruments from "other".
+    cascade: bool = False
+
+
+def cascade_available(root: Path, quality: Quality, choice: ModelChoice) -> bool:
+    if choice != "auto" or quality == "fast":
+        return False
+    return all(asset.path.is_file() for asset in model_assets(root, True))
 
 
 def plan_automatic(root: Path, quality: Quality, choice: ModelChoice, candidates: tuple[str, ...], *,
@@ -50,6 +58,10 @@ def plan_automatic(root: Path, quality: Quality, choice: ModelChoice, candidates
         unresolved = tuple(name for name in candidates if name not in covered)
         broad = [(name, group) for name in unresolved for group in covered if name in GROUPS.get(group, ())]
         messages = []
+        cascade = cascade_available(root, mode, choice)
+        if cascade:
+            messages.append("先分离常用声部，再从「其他」中识别并提取主导乐器。")
+            return AutomaticPlan(model, mode, targets, candidates, (), ''.join(messages), attempted, cascade=True)
         if not candidates:
             messages.append("乐器识别未得出可靠结果，已尝试分离常用声部。")
         if unresolved:
