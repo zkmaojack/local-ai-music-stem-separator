@@ -52,3 +52,4 @@ class SeparationResult:
     export_gain: float
     diagnostics: dict[str, dict] | None = None
     validation_notice: str = ""
+    analysis: dict | None = None

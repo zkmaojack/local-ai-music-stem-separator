@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
 
 from stem_separator.application.instruments import LABELS, STANDARD
 from stem_separator.audio.playback import Preview, StemPlayer
+from stem_separator.gui.clip_editor import ClipEditor, clip_frame
 from stem_separator.gui.controls import (
     ChannelSlider, Timeline, TimelineHover, TrackName, Waveform, plot_fraction, time_text,
 )
@@ -29,10 +30,13 @@ STEM_COLORS = STEM_TONES | {stem: STEM_TONES[family] for family, stems in STEM_G
 
 class Results(QWidget):
     audio_error = Signal(str)
+    save_clip_requested = Signal(str, object, object)
 
     def __init__(self) -> None:
         super().__init__()
         self.player: StemPlayer | None = None
+        self._clip_player: StemPlayer | None = None
+        self._clip: tuple[str, int, int] | None = None
         self.waveforms: list[Waveform] = []
         self.mutes: list[HardwareButton] = []
         self.solos: list[HardwareButton] = []
@@ -60,6 +64,12 @@ class Results(QWidget):
         screen_layout.setSpacing(0)
         screen_layout.addWidget(self.display)
         layout.addWidget(bezel, 1)
+        self.clip_editor = ClipEditor()
+        self.clip_editor.times_edited.connect(self._edit_clip_times)
+        self.clip_editor.preview.clicked.connect(self._toggle_clip_preview)
+        self.clip_editor.save.clicked.connect(self._request_clip_save)
+        self.clip_editor.dismiss.clicked.connect(self._clear_clip)
+        layout.addWidget(self.clip_editor)
         self.deck = HardwarePanel(objectName="deck")
         transport = QHBoxLayout(self.deck)
         transport.setContentsMargins(3 * SPACE, 2 * SPACE, 4 * SPACE, 2 * SPACE)
@@ -168,6 +178,8 @@ class Results(QWidget):
             name = TrackName(label)
             wave = Waveform(STEM_COLORS.get(track, WAVEFORM))
             self._connect_plot(wave)
+            wave.setAccessibleName(f"{label} · 音轨波形")
+            wave.range_selected.connect(lambda start, end, track_id=track: self._select_clip(track_id, start, end))
             wave.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             wave.customContextMenuRequested.connect(
                 lambda point, i=index, track_id=track, widget=wave:
@@ -206,6 +218,8 @@ class Results(QWidget):
         # Keep the active exit button reachable when the soloed row is hidden.
         if not visible and self.active_solo == track:
             self._solo(track, False)
+        if not visible and self._clip is not None and self._clip[0] == track:
+            self._clear_clip()
         self._hide_hover()
         row, widgets = self.rows[track]
         for widget in widgets:
@@ -213,20 +227,111 @@ class Results(QWidget):
         self.display.widget().layout().setRowStretch(row, int(visible))
 
     def _track_menu(self, anchor, point, index: int, track: str) -> None:
-        if self.player is None or self.active_solo not in (None, track):
+        if self.player is None:
             return
         menu = DeviceMenu(anchor)
         menu.setAccessibleName(LABELS[track])
-        for button, title in ((self.mutes[index], "静音"), (self.solos[index], "独听")):
-            action = menu.addAction(title)
-            action.setCheckable(True)
-            action.setChecked(button.isChecked())
-            action.setEnabled(button.isEnabled())
-            action.triggered.connect(lambda _, key=button: key.click())
-        menu.addSeparator()
-        menu.addAction("隐藏此轨", lambda: self.set_track_visible(track, False))
-        menu.addAction("显示全部音轨", self._show_all_tracks)
+        menu.addAction("截取片段", lambda: self._open_clip_editor(track))
+        if self.active_solo in (None, track):
+            menu.addSeparator()
+            for button, title in ((self.mutes[index], "静音"), (self.solos[index], "独听")):
+                action = menu.addAction(title)
+                action.setCheckable(True)
+                action.setChecked(button.isChecked())
+                action.setEnabled(button.isEnabled())
+                action.triggered.connect(lambda _, key=button: key.click())
+            menu.addSeparator()
+            menu.addAction("隐藏此轨", lambda: self.set_track_visible(track, False))
+            menu.addAction("显示全部音轨", self._show_all_tracks)
         menu.run_at(point)
+
+    def _open_clip_editor(self, track: str) -> None:
+        if self.player and (self._clip is None or self._clip[0] != track):
+            preview = self.player.preview
+            length = min(preview.frames, 5 * preview.sample_rate)
+            start = min(self.player.position, preview.frames - length)
+            self._set_clip(track, start, start + length)
+        self.clip_editor.start.setFocus()
+        self.clip_editor.start.selectAll()
+
+    def _select_clip(self, track: str, start: float, end: float) -> None:
+        if self.player:
+            frames = self.player.preview.frames
+            first = min(frames - 1, round(start * frames))
+            self._set_clip(track, first, max(first + 1, round(end * frames)))
+
+    def _set_clip(self, track: str, start: int, end: int) -> None:
+        self._stop_clip_preview()
+        self._set_clip_range(track, start, end)
+        self.clip_editor.show_range(LABELS[track], start, end, self.player.preview.sample_rate)
+        self._refresh()
+
+    def _set_clip_range(self, track: str, start: int, end: int) -> None:
+        if self._clip is not None and self._clip[0] != track:
+            self.rows[self._clip[0]][1][1].set_selection(None)
+        self._clip = (track, start, end)
+        frames = self.player.preview.frames
+        self.rows[track][1][1].set_selection((start / frames, end / frames))
+
+    def _edit_clip_times(self) -> None:
+        if self._clip is None or self.player is None:
+            return
+        track, start, end = self._clip
+        preview = self.player.preview
+        first = clip_frame(self.clip_editor.start.text(), start, preview.sample_rate, preview.frames)
+        last = clip_frame(self.clip_editor.end.text(), end, preview.sample_rate, preview.frames)
+        self._stop_clip_preview()
+        if first is not None and last is not None and first < last:
+            self._set_clip_range(track, first, last)
+            self.clip_editor.update_duration(last - first, preview.sample_rate)
+        else:
+            self.clip_editor.update_duration(None, preview.sample_rate)
+        self._refresh()
+
+    def _clear_clip(self) -> None:
+        self._stop_clip_preview()
+        if self._clip is not None:
+            self.rows[self._clip[0]][1][1].set_selection(None)
+            self._clip = None
+        self.clip_editor.hide()
+        self._refresh()
+
+    def _request_clip_save(self) -> None:
+        if self._clip is not None and self.clip_editor.save.isEnabled():
+            self._stop_clip_preview()
+            self._refresh()
+            self.save_clip_requested.emit(*self._clip)
+
+    def _toggle_clip_preview(self) -> None:
+        if self.player is None or self._clip is None or not self.clip_editor.preview.isEnabled():
+            return
+        if self._clip_player is not None:
+            self._stop_clip_preview()
+        else:
+            track, start, end = self._clip
+            preview = self.player.preview
+            index = tuple(self.rows).index(track)
+            samples = preview.samples[index][start:end]
+            self.player.pause()
+            self.player.close()
+            player = StemPlayer(Preview((samples,), (), preview.sample_rate))
+            player.gains = (self.volume.value() / 100,)
+            try:
+                player.play()
+            except sd.PortAudioError as error:
+                self._playback_error(error)
+            else:
+                self._clip_player = player
+                self.clip_editor.preview.setText("停止试听")
+        self._refresh()
+
+    def _stop_clip_preview(self) -> None:
+        player, self._clip_player = self._clip_player, None
+        if player is not None:
+            player.pause()
+            player.close()
+            self.player.seek(self._clip[1] + player.position)
+            self.clip_editor.preview.setText("试听片段")
 
     def _show_all_tracks(self) -> None:
         for track in self.rows:
@@ -292,9 +397,11 @@ class Results(QWidget):
 
     def hideEvent(self, event) -> None:
         self.timer.stop()
+        self._stop_clip_preview()
         super().hideEvent(event)
 
     def clear(self) -> None:
+        self._clear_clip()
         self.timer.stop()
         self._dim_motion.stop()
         self.active_solo = None
@@ -308,6 +415,10 @@ class Results(QWidget):
             waveform.set_samples(None)
 
     def toggle_play(self) -> None:
+        if self._clip_player is not None:
+            self._stop_clip_preview()
+            self._refresh()
+            return
         if self.player:
             try:
                 if self.player.playing:
@@ -320,6 +431,7 @@ class Results(QWidget):
 
     def seek(self, fraction: float) -> None:
         if self.player:
+            self._stop_clip_preview()
             try:
                 self.player.seek(round(fraction * self.player.preview.frames))
             except sd.PortAudioError as error:
@@ -352,9 +464,11 @@ class Results(QWidget):
         button.setAccessibleName(description)
 
     def _gains(self) -> None:
+        master = self.volume.value() / 100
         if self.player:
-            master = self.volume.value() / 100
             self.player.gains = tuple(master if self._audible(track) else 0. for track in self.rows)
+        if self._clip_player:
+            self._clip_player.gains = (master,)
 
     def _audible(self, track: str) -> bool:
         return track == self.active_solo if self.active_solo is not None else track not in self.user_muted
@@ -401,7 +515,9 @@ class Results(QWidget):
     def _refresh(self) -> None:
         if not self.player:
             return
-        playing = self.player.playing
+        if self._clip_player is not None and not self._clip_player.playing:
+            self._stop_clip_preview()
+        playing = self._clip_player is not None or self.player.playing
         if playing and self.isVisible():
             if not self.timer.isActive():
                 self.timer.start()
@@ -413,7 +529,7 @@ class Results(QWidget):
             self.play_key.setAccessibleName("暂停" if playing else "播放")
             self.play_key.setToolTip(self.play_key.accessibleName())
             self.play_key.update()
-        frames = self.player.position
+        frames = self._clip[1] + self._clip_player.position if self._clip_player else self.player.position
         preview = self.player.preview
         fraction = frames / preview.frames
         if not self.scrub.isSliderDown():

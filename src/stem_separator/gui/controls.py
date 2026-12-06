@@ -2,7 +2,7 @@ from math import ceil
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRegion
-from PySide6.QtWidgets import QLabel, QSlider, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QSlider, QWidget
 
 from stem_separator.audio.playback import WaveformPeaks
 from stem_separator.gui.hardware import _surface
@@ -296,6 +296,8 @@ class TimelineHover(QWidget):
 
 
 class Waveform(AudioPlot):
+    range_selected = Signal(float, float)
+
     def __init__(self, tone: str = WAVEFORM) -> None:
         super().__init__()
         self.tone = QColor(tone)
@@ -306,10 +308,78 @@ class Waveform(AudioPlot):
         self._audible = True
         self._solo = False
         self._dim = 0.
+        self._selection: tuple[float, float] | None = None
+        self._draft: tuple[float, float] | None = None
+        self._press_x: float | None = None
+        self._fixed_edge = 0.
+        self._drag_distance = QApplication.startDragDistance()
         self.setMinimumHeight(48)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setToolTip("单击定位，拖动截取片段。也可以右键选择「截取片段」。")
+
+    def set_selection(self, selection: tuple[float, float] | None) -> None:
+        self._selection = selection
+        self.update()
+
+    def _nearest_edge(self, x: float) -> int | None:
+        if self._selection is None:
+            return None
+        distances = [abs(x - plot_x(edge, self.width())) for edge in self._selection]
+        nearest = distances.index(min(distances))
+        return nearest if distances[nearest] <= 7 else None
+
+    def mousePressEvent(self, event) -> None:
+        if self._samples is None or event.button() != Qt.MouseButton.LeftButton:
+            return
+        self._press_x = event.position().x()
+        edge = self._nearest_edge(self._press_x)
+        self._drag_distance = 2 if edge is not None else QApplication.startDragDistance()
+        self._fixed_edge = (self._selection[1 - edge] if edge is not None
+                            else plot_fraction(self._press_x, self.width()))
+        event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        x = event.position().x()
+        if self._press_x is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            if self._draft is not None or abs(x - self._press_x) >= self._drag_distance:
+                self._draft = self._range_at(x)
+                self.update()
+        else:
+            cursor = (Qt.CursorShape.SizeHorCursor if self._nearest_edge(x) is not None
+                      else Qt.CursorShape.PointingHandCursor)
+            self.setCursor(cursor)
+        super().mouseMoveEvent(event)
+
+    def _range_at(self, x: float) -> tuple[float, float]:
+        edge = plot_fraction(x, self.width())
+        return min(self._fixed_edge, edge), max(self._fixed_edge, edge)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._press_x is None or event.button() != Qt.MouseButton.LeftButton:
+            return
+        x = event.position().x()
+        dragged = self._draft is not None or abs(x - self._press_x) >= self._drag_distance
+        self._press_x = self._draft = None
+        if dragged:
+            start, end = self._range_at(x)
+            if start < end:
+                self.range_selected.emit(start, end)
+            self.update()
+        else:
+            self.seek.emit(plot_fraction(x, self.width()))
+        event.accept()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Menu or (event.key() == Qt.Key.Key_F10 and
+                                              event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            self.customContextMenuRequested.emit(self.rect().center())
+            event.accept()
+        else:
+            super().keyPressEvent(event)
 
     def set_samples(self, samples: WaveformPeaks | None) -> None:
         self._samples = samples
+        self._selection = self._draft = self._press_x = None
         self._build_path()
         self._surface = QPixmap()
         self.update()
@@ -389,6 +459,17 @@ class Waveform(AudioPlot):
             self._surface = self._render_signal(scale)
         painter = QPainter(self)
         painter.drawPixmap(0, 0, self._surface)
+        selected = self._draft if self._draft is not None else self._selection
+        if selected is not None:
+            left, right = (plot_x(edge, self.width()) for edge in selected)
+            color = QColor(self.tone).lighter(140)
+            tint = QColor(color)
+            tint.setAlpha(58)
+            painter.fillRect(QRectF(left, 2, right - left, self.height() - 4), tint)
+            painter.setPen(QPen(color, 1.5))
+            for edge in (left, right):
+                painter.drawLine(QPointF(edge, 2), QPointF(edge, self.height() - 2))
+                painter.fillRect(QRectF(edge - 2, self.height() / 2 - 7, 4, 14), color)
         painter.setPen(QColor(PLOT_CURSOR))
         x = plot_x(self.position, self.width())
         painter.drawLine(QPointF(x, 0), QPointF(x, self.height()))

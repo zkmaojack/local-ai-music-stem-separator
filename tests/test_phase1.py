@@ -11,7 +11,7 @@ from stem_separator.application.types import SeparationError
 from stem_separator.audio.decode import decode_audio
 from stem_separator.backends.base import ModelSpec
 from stem_separator.storage import model_cache
-from stem_separator.storage.export import copy_stems, export_stems
+from stem_separator.storage.export import copy_stem_clip, copy_stems, export_stems
 
 SPEC = ModelSpec("htdemucs", 44100, 2, ("vocals", "drums", "bass", "other"))
 
@@ -90,6 +90,53 @@ def test_copy_exports_only_selected_tracks_and_preserves_bytes(tmp_path: Path) -
     assert (destination / "vocals.wav").read_bytes() == paths["vocals"].read_bytes()
     with pytest.raises(SeparationError, match="already exists"):
         copy_stems(destination, [paths["drums"]])
+
+
+def test_clip_keeps_exact_24_bit_frames_and_preserves_existing_files(tmp_path: Path) -> None:
+    samples = np.random.default_rng(82).integers(-2**23, 2**23, (70_013, 2), dtype=np.int32) << 8
+    source = tmp_path / "音轨.wav"
+    sf.write(source, samples, 48000, subtype="PCM_24")
+    for name, start, end in (("开头", 0, 1), ("中段", 77, 69_889), ("结尾", 69_900, len(samples))):
+        destination = tmp_path / f"{name}.wav"
+        progress = []
+        copy_stem_clip(source, destination, start, end, progress=lambda done, total: progress.append((done, total)))
+        actual, rate = sf.read(destination, dtype="int32", always_2d=True)
+        assert rate == 48000 and sf.info(destination).subtype == "PCM_24"
+        np.testing.assert_array_equal(actual, samples[start:end])
+        assert progress[0] == (0, end - start) and progress[-1] == (end - start, end - start)
+    with pytest.raises(SeparationError, match="already exists"):
+        copy_stem_clip(source, destination, 0, 1)
+    np.testing.assert_array_equal(sf.read(destination, dtype="int32")[0], samples[69_900:])
+
+
+def test_clip_cancellation_and_invalid_range_leave_no_partial_wav(tmp_path: Path) -> None:
+    source, destination = tmp_path / "track.wav", tmp_path / "clip.wav"
+    sf.write(source, np.zeros((70_003, 2), dtype=np.float32), 44_100, subtype="PCM_24")
+    with pytest.raises(SeparationError, match="超出音轨范围"):
+        copy_stem_clip(source, destination, 5, 70_004)
+
+    cancelled = False
+
+    def report_progress(done, _total):
+        nonlocal cancelled
+        cancelled = done > 0
+
+    def check_cancel():
+        if cancelled:
+            raise InterruptedError("已取消")
+
+    with pytest.raises(InterruptedError, match="已取消"):
+        copy_stem_clip(source, destination, 1, 70_002, progress=report_progress, check_cancel=check_cancel)
+    assert list(tmp_path.iterdir()) == [source]
+
+    def concurrent_save(done, total):
+        if done == total:
+            destination.write_bytes(b"other save")
+
+    with pytest.raises(SeparationError, match="Could not export"):
+        copy_stem_clip(source, destination, 1, 70_002, progress=concurrent_save)
+    assert set(tmp_path.iterdir()) == {source, destination}
+    assert destination.read_bytes() == b"other save"
 
 
 def test_cached_weights_are_verified_without_network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

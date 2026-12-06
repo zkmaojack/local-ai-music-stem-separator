@@ -146,13 +146,15 @@ def recognize(source: Path, model_dir: Path, quality: Quality,
     return result
 
 
-def recognize_audio(source, audio, model_dir, quality, progress, check_cancel) -> RecognitionResult:
+def scan_yamnet(audio: NDArray[np.float32], model_dir: Path, progress: ProgressCallback,
+                message: str = "正在识别乐器和声部…") -> tuple[NDArray[np.float32], list[int], int]:
+    """Return YAMNet scores for each non-silent window of mono 16 kHz audio and its offsets."""
     from ai_edge_litert.interpreter import Interpreter
 
     rate = 16000
     progress(Progress("load", "正在加载乐器识别模型…", model="YAMNet",
                       duration=len(audio) / rate, device="CPU"))
-    assets = recognition_assets(model_dir, quality)
+    assets = recognition_assets(model_dir, "fast")
     with assets[0].open_checkpoint() as checkpoint:
         interpreter = Interpreter(model_content=checkpoint.read(), num_threads=2)
     interpreter.allocate_tensors()
@@ -164,17 +166,23 @@ def recognize_audio(source, audio, model_dir, quality, progress, check_cancel) -
     patches, scanned = [], []
     for index, offset in enumerate(offsets):
         if index % 16 == 0:
-            progress(Progress("analysis", "正在识别乐器和声部…", index, len(offsets)))
+            progress(Progress("analysis", message, index, len(offsets), model="YAMNet", device="CPU"))
         window = audio[offset:offset + width]
         if not has_signal(window):
             continue
         interpreter.set_tensor(inp["index"], np.pad(window, (0, width - len(window))))
         interpreter.invoke()
         patches.append(interpreter.get_tensor(out)[0])
-        scanned.append(offset)
-    if not patches:
+        scanned.append(int(offset))
+    values = np.asarray(patches, dtype=np.float32) if patches else np.zeros((0, 521), dtype=np.float32)
+    return values, scanned, width
+
+
+def recognize_audio(source, audio, model_dir, quality, progress, check_cancel) -> RecognitionResult:
+    rate = 16000
+    values, scanned, width = scan_yamnet(audio, model_dir, progress)
+    if not len(values):
         return RecognitionResult((), ())
-    values = np.asarray(patches)
     yamnet = classify_yamnet(values)
     weak_tracks = set()
     families = set()
